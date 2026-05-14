@@ -4,23 +4,38 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import sys
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 
 from .models import Record
 from .storage import Storage
+from .tag_utils import build_tag_tree, render_tag_tree
 
 console = Console()
 
 # 标签正则：匹配 #标签 或 #父标签/子标签
 TAG_PATTERN = re.compile(r"#([a-zA-Z\u4e00-\u9fa0][a-zA-Z\u4e00-\u9fa00-9_/]*)")
+
+# 媒体扩展名映射
+MEDIA_EXT_MAP = {
+    ".jpg": "image", ".jpeg": "image", ".png": "image",
+    ".gif": "image", ".webp": "image", ".bmp": "image",
+    ".mp3": "audio", ".wav": "audio", ".m4a": "audio",
+    ".mp4": "video", ".mov": "video", ".avi": "video",
+}
+
+# 媒体图标
+MEDIA_ICONS = {"text": "", "image": "🖼", "audio": "🎙", "video": "🎬"}
 
 
 def parse_tags(text: str) -> list[str]:
@@ -38,10 +53,37 @@ def strip_tags(text: str) -> str:
     return TAG_PATTERN.sub("", text).strip()
 
 
+def _error(msg: str) -> None:
+    """打印错误信息并退出"""
+    console.print(f"\n[red]错误：{msg}[/red]")
+    sys.exit(1)
+
+
+def _format_size(size_bytes: int) -> str:
+    """格式化文件大小"""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    elif size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    else:
+        return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def _matches_tag(record_tags: list[str], filter_parts: list[str]) -> bool:
+    """检查记录的标签是否匹配筛选条件"""
+    if not filter_parts:
+        return True
+    if len(record_tags) < len(filter_parts):
+        return False
+    return record_tags[: len(filter_parts)] == filter_parts
+
+
+# ==================== 命令实现 ====================
+
+
 def cmd_add(args: argparse.Namespace) -> None:
     """添加一条记录"""
     storage = Storage()
-
     content = args.content
     media_path = args.media
 
@@ -56,18 +98,10 @@ def cmd_add(args: argparse.Namespace) -> None:
     if media_path:
         media_file = Path(media_path)
         if not media_file.exists():
-            console.print(f"[red]错误：文件不存在 {media_file}[/red]")
-            sys.exit(1)
+            _error(f"文件不存在: {media_file}")
 
-        # 根据扩展名判断类型
         ext = media_file.suffix.lower()
-        ext_map = {
-            ".jpg": "image", ".jpeg": "image", ".png": "image",
-            ".gif": "image", ".webp": "image", ".bmp": "image",
-            ".mp3": "audio", ".wav": "audio", ".m4a": "audio",
-            ".mp4": "video", ".mov": "video", ".avi": "video",
-        }
-        media_type = ext_map.get(ext, "image")
+        media_type = MEDIA_EXT_MAP.get(ext, "image")
 
         # 复制到 media/ 目录
         media_dir = storage.get_media_dir()
@@ -75,8 +109,10 @@ def cmd_add(args: argparse.Namespace) -> None:
         ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
         new_name = f"{ts}_{stem}{ext}"
         dest = media_dir / new_name
-        import shutil
-        shutil.copy2(str(media_file), str(dest))
+        try:
+            shutil.copy2(str(media_file), str(dest))
+        except (OSError, shutil.Error) as e:
+            _error(f"复制媒体文件失败: {e}")
         media_rel = str(dest.relative_to(media_dir))
 
     # 清理文本中的标签
@@ -116,10 +152,7 @@ def cmd_list(args: argparse.Namespace) -> None:
     tag_filter = args.tag
     if tag_filter:
         parts = tag_filter.split("/")
-        records = [
-            r for r in records
-            if _matches_tag(r.get("tags", []), parts)
-        ]
+        records = [r for r in records if _matches_tag(r.get("tags", []), parts)]
 
     # 限制数量
     limit = args.limit
@@ -131,7 +164,6 @@ def cmd_list(args: argparse.Namespace) -> None:
         return
 
     # 构建表格
-    from rich.table import Table
     table = Table(show_header=True, header_style="bold green")
     table.add_column("#", style="dim", width=4)
     table.add_column("时间", width=18)
@@ -139,38 +171,18 @@ def cmd_list(args: argparse.Namespace) -> None:
     table.add_column("内容", width=50)
     table.add_column("媒体", width=6)
 
-    media_icons = {"text": "", "image": "🖼", "audio": "🎙", "video": "🎬"}
-
     for i, r in enumerate(records, 1):
         tags_str = " > ".join(r.get("tags", []))
         content = (r.get("content", "") or "")[:40]
-        media_icon = media_icons.get(r.get("media_type", "text"), "")
+        media_icon = MEDIA_ICONS.get(r.get("media_type", "text"), "")
         created = r.get("created_at", "")[:19].replace("T", " ")
 
         table.add_row(
-            str(i),
-            created,
-            tags_str,
-            escape(content),
-            media_icon,
+            str(i), created, tags_str, escape(content), media_icon,
         )
 
     console.print(f"\n共 {len(records)} 条记录\n")
     console.print(table)
-
-
-def _matches_tag(record_tags: list[str], filter_parts: list[str]) -> bool:
-    """检查记录的标签是否匹配筛选条件
-
-    记录 tags 是扁平数组如 ["工作", "项目A"]
-    filter_parts 是筛选路径拆分如 ["工作", "项目A"]
-    检查 record_tags 的前缀是否匹配 filter_parts
-    """
-    if not filter_parts:
-        return True
-    if len(record_tags) < len(filter_parts):
-        return False
-    return record_tags[: len(filter_parts)] == filter_parts
 
 
 def cmd_show(args: argparse.Namespace) -> None:
@@ -185,8 +197,7 @@ def cmd_show(args: argparse.Namespace) -> None:
             break
 
     if not record:
-        console.print(f"[red]错误：未找到记录 {args.id}[/red]")
-        sys.exit(1)
+        _error(f"未找到记录 {args.id}")
 
     # 构建详情面板
     lines = []
@@ -198,17 +209,10 @@ def cmd_show(args: argparse.Namespace) -> None:
     media_path = record.get("media_path")
     if media_path:
         full_path = str(storage.get_media_dir() / media_path)
-        from pathlib import Path
         p = Path(full_path)
         if p.exists():
             size = p.stat().st_size
-            if size < 1024:
-                size_str = f"{size} B"
-            elif size < 1024 * 1024:
-                size_str = f"{size / 1024:.1f} KB"
-            else:
-                size_str = f"{size / (1024 * 1024):.1f} MB"
-            lines.append(f"[bold]媒体:[/bold] {full_path} ({size_str})")
+            lines.append(f"[bold]媒体:[/bold] {full_path} ({_format_size(size)})")
         else:
             lines.append(f"[bold]媒体:[/bold] {full_path} [dim](文件不存在)[/dim]")
 
@@ -222,10 +226,8 @@ def cmd_show(args: argparse.Namespace) -> None:
 
 def cmd_tree(args: argparse.Namespace) -> None:
     """展示标签树"""
-    from .tag_utils import build_tag_tree, render_tag_tree
     storage = Storage()
     records = storage.load_records()
-
     tree = build_tag_tree(records)
     console.print("")
     render_tag_tree(tree)
@@ -246,8 +248,6 @@ def cmd_search(args: argparse.Namespace) -> None:
         console.print(f"[dim]没有找到匹配 \"{escape(keyword)}\" 的记录[/dim]")
         return
 
-    # 高亮关键词
-    from rich.text import Text
     console.print(f"\n找到 [bold green]{len(results)}[/bold green] 条匹配记录\n")
 
     for i, r in enumerate(results, 1):
@@ -284,17 +284,15 @@ def cmd_stats(args: argparse.Namespace) -> None:
 
     total = len(records)
 
-    # 计算日期分布
-    from collections import Counter
-    date_counts = Counter()
-    tag_counts = Counter()
-    media_counts = Counter()
+    # 统计
+    date_counts: Counter = Counter()
+    tag_counts: Counter = Counter()
+    media_counts: Counter = Counter()
 
     for r in records:
         created = r.get("created_at", "")
         if created:
-            date_key = created[:10]  # YYYY-MM-DD
-            date_counts[date_key] += 1
+            date_counts[created[:10]] += 1
         for tag in r.get("tags", []):
             tag_counts[tag] += 1
         media_counts[r.get("media_type", "text")] += 1
@@ -303,7 +301,6 @@ def cmd_stats(args: argparse.Namespace) -> None:
     sorted_dates = sorted(date_counts.keys(), reverse=True)
     consecutive = 0
     if sorted_dates:
-        from datetime import timedelta
         expected = datetime.strptime(sorted_dates[0], "%Y-%m-%d").date()
         for d in sorted_dates:
             if datetime.strptime(d, "%Y-%m-%d").date() == expected:
@@ -312,7 +309,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
             else:
                 break
 
-    # 输出概览
+    # 概览
     console.print("")
     console.print(Panel(
         f"[bold]总记录数:[/bold] {total}\n"
@@ -323,7 +320,6 @@ def cmd_stats(args: argparse.Namespace) -> None:
     ))
 
     # 热力图（近30天）
-    from datetime import timedelta
     today = datetime.now().date()
     console.print("\n[cyan]近30天记录热力图[/cyan]")
     heat = []
@@ -340,7 +336,6 @@ def cmd_stats(args: argparse.Namespace) -> None:
         else:
             heat.append("[yellow]●[/yellow]")
 
-    # 每7个一行
     for row_start in range(0, len(heat), 7):
         row = heat[row_start:row_start + 7]
         console.print("  " + " ".join(row))
@@ -355,9 +350,8 @@ def cmd_stats(args: argparse.Namespace) -> None:
 
     # 媒体类型
     console.print("\n[cyan]媒体类型[/cyan]")
-    media_icons = {"text": "📝", "image": "🖼", "audio": "🎙", "video": "🎬"}
     for mtype, count in media_counts.most_common():
-        icon = media_icons.get(mtype, "❓")
+        icon = MEDIA_ICONS.get(mtype, "❓")
         console.print(f"  {icon} {mtype:<8} {count}")
     console.print("")
 
@@ -367,9 +361,14 @@ def cmd_summary(args: argparse.Namespace) -> None:
     storage = Storage()
     records = storage.load_records()
 
-    # 确定日期范围
+    # 确定日期
     if args.date:
         target_date = args.date
+        # 验证日期格式
+        try:
+            datetime.strptime(target_date, "%Y-%m-%d")
+        except ValueError:
+            _error(f"日期格式错误，请使用 YYYY-MM-DD，例如: 2024-01-15")
     else:
         target_date = datetime.now().strftime("%Y-%m-%d")
 
@@ -384,8 +383,7 @@ def cmd_summary(args: argparse.Namespace) -> None:
         return
 
     # 按标签分组
-    from collections import defaultdict
-    groups = defaultdict(list)
+    groups: dict[str, list] = defaultdict(list)
     for r in day_records:
         key = " > ".join(r.get("tags", []))
         groups[key].append(r)
@@ -405,49 +403,96 @@ def cmd_summary(args: argparse.Namespace) -> None:
         for r in items:
             created = (r.get("created_at", "") or "")[:16].replace("T", " ")
             content = (r.get("content", "") or "(空)")[:60]
-            media_icon = {"image": "🖼", "audio": "🎙", "video": "🎬"}.get(
-                r.get("media_type", "text"), ""
-            )
+            media_icon = MEDIA_ICONS.get(r.get("media_type", "text"), "")
             console.print(f"    [dim]{created}[/dim]  {content}{media_icon}")
 
     console.print("")
 
 
-def main():
+# ==================== CLI 入口 ====================
+
+
+def main() -> None:
     """CLI 入口"""
     parser = argparse.ArgumentParser(
         prog="treelog",
         description="🌳 TreeLog - 树状速记 CLI 工具",
+        epilog="示例:\n"
+               "  treelog add \"今天完成了需求评审 #工作/项目A\"\n"
+               "  treelog add \"会议白板\" -m /path/to/photo.jpg\n"
+               "  treelog list -t 工作/项目A -n 10\n"
+               "  treelog search \"需求评审\"\n"
+               "  treelog stats\n"
+               "  treelog summary 2024-01-15",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest="command", help="可用命令")
 
     # add
-    add_parser = subparsers.add_parser("add", help="添加一条记录")
+    add_parser = subparsers.add_parser(
+        "add",
+        help="添加一条记录",
+        epilog='示例: treelog add "今天完成了需求评审 #工作/项目A"',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     add_parser.add_argument("content", help="记录内容（用 #标签 添加标签）")
-    add_parser.add_argument("-m", "--media", help="媒体文件路径")
+    add_parser.add_argument("-m", "--media", help="媒体文件路径（图片/音频/视频）")
 
     # list
-    list_parser = subparsers.add_parser("list", help="查看记录列表")
-    list_parser.add_argument("-t", "--tag", help="按标签筛选（支持层级）")
+    list_parser = subparsers.add_parser(
+        "list",
+        help="查看记录列表",
+        epilog='示例: treelog list -t 工作/项目A -n 10',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    list_parser.add_argument("-t", "--tag", help="按标签筛选（支持层级，如 工作/项目A）")
     list_parser.add_argument("-n", "--limit", type=int, default=20, help="显示条数（默认20）")
 
     # show
-    show_parser = subparsers.add_parser("show", help="查看单条记录详情")
+    show_parser = subparsers.add_parser(
+        "show",
+        help="查看单条记录详情",
+        epilog='示例: treelog show 20240115120000_abc123',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     show_parser.add_argument("id", help="记录 ID")
 
     # tree
-    subparsers.add_parser("tree", help="展示标签树")
+    subparsers.add_parser(
+        "tree",
+        help="展示标签树",
+        epilog="示例: treelog tree",
+    )
 
     # search
-    search_parser = subparsers.add_parser("search", help="关键词搜索")
+    search_parser = subparsers.add_parser(
+        "search",
+        help="关键词搜索",
+        epilog='示例: treelog search "需求评审"',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     search_parser.add_argument("keyword", help="搜索关键词")
 
     # stats
-    subparsers.add_parser("stats", help="统计信息")
+    subparsers.add_parser(
+        "stats",
+        help="统计信息（概览 + 热力图 + 分布）",
+        epilog="示例: treelog stats",
+    )
 
     # summary
-    summary_parser = subparsers.add_parser("summary", help="日记摘要")
-    summary_parser.add_argument("date", nargs="?", default=None, help="日期（YYYY-MM-DD），默认今天")
+    summary_parser = subparsers.add_parser(
+        "summary",
+        help="日记摘要",
+        epilog='示例: treelog summary  或  treelog summary 2024-01-15',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    summary_parser.add_argument(
+        "date",
+        nargs="?",
+        default=None,
+        help="日期（YYYY-MM-DD），默认今天",
+    )
 
     args = parser.parse_args()
 
@@ -467,9 +512,13 @@ def main():
 
     try:
         commands[args.command](args)
+    except KeyboardInterrupt:
+        console.print("\n[yellow]操作已取消[/yellow]")
+        sys.exit(130)
+    except SystemExit:
+        raise
     except Exception as e:
-        console.print(f"\n[red]错误：{e}[/red]")
-        sys.exit(1)
+        _error(str(e))
 
 
 if __name__ == "__main__":
